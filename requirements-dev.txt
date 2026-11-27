@@ -1,0 +1,6 @@
+customtkinter>=5.2
+pillow
+pystray
+pyinstaller
+pytest
+qrcode[pil]

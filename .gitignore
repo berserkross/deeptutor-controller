@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+build/
+dist/
+version_info.txt
+*.spec
+logs/
+*.exe
+.dsh-scratch/
