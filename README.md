@@ -53,7 +53,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 1. 改 `VERSION` 和 `CHANGELOG.md`；
 2. `python -m pytest -q`；
 3. `powershell -ExecutionPolicy Bypass -File scripts\build.ps1`；
-4. 打 tag、建 Release，附 `dist\DeepTutor 控制台.exe`（构建脚本会打印大小与 SHA256）。
+4. 打 tag、建 Release；上传时用 ASCII 文件名（如 `DeepTutorConsole-2.4.0.exe`），中文文件名会被 GitHub 改成 `DeepTutor.exe`。构建脚本会打印大小与 SHA256。
 
 ## 已知限制
 
