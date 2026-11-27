@@ -40,7 +40,7 @@ OLLAMA_MODELS = Path(os.environ.get("OLLAMA_MODELS") or r"E:\OllamaModels")
 ICON = APP_DIR / "icons" / "deeptutor.ico"
 OLLAMA_APP = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama app.exe"
 
-VERSION = "2.5.0"
+VERSION = "2.6.0"
 LOG_DIR = APP_DIR / "logs"
 LOG_FALLBACK = Path(os.environ.get("LOCALAPPDATA") or str(APP_DIR)) / "DeepTutor" / "logs"
 MUTEX_NAME = "Local\\DeepTutorController"
@@ -245,6 +245,60 @@ def detail_lines(*, backend: bool, models: Sequence[str], ts_ip: str | None,
         "Ollama": list(models) or ["没有模型"],
         "手机": phones or ["还没有可用地址"],
     }
+
+
+# ---------------- 主窗口状态块 ----------------
+STATUS_TITLES = ("后端", "网页", "Ollama", "手机")
+
+
+def status_tiles(*, backend: bool, frontend: bool, oll: str | None,
+                 models: Sequence[str], ts_ip: str | None, lan: Sequence[str],
+                 api_pids: Sequence[int], web_pids: Sequence[int],
+                 api_port: int, web_port: int) -> dict[str, tuple[str, str, str]]:
+    """主窗口四个状态块：(大字, 副行, 语气)。语气沿用托盘的 ok/off。
+
+    大字只回答「通不通」，细节放副行——和 cc-switch 那种卡片一样，扫一眼够用。
+    """
+    def pid_text(values: Sequence[int]) -> str:
+        return "PID " + "、".join(str(v) for v in values) if values else ""
+
+    lan_first = next((ip for ip in lan if ip), "")
+    if ts_ip:
+        phone, phone_sub = ts_ip, (f"局域网 {lan_first}" if lan_first else "Tailscale 直连")
+    elif lan_first:
+        phone, phone_sub = lan_first, "局域网 · 未检测到 Tailscale"
+    else:
+        phone, phone_sub = "未检测到", "开 Tailscale 或连同一个 Wi-Fi"
+
+    shown = "、".join(models[:2]) + (" 等" if len(models) > 2 else "")
+    if backend:
+        back_sub = f"{pid_text(api_pids)} · 端口 {api_port}".strip(" ·")
+    else:
+        back_sub = f"端口 {api_port} · 没在跑"
+    web_sub = (f"{pid_text(web_pids)} · 端口 {web_port}".strip(" ·") if frontend
+               else f"端口 {web_port} · 没在跑")
+    return {
+        "后端": ("就绪" if backend else "未启动", back_sub, "ok" if backend else "off"),
+        "网页": ("可访问" if frontend else "未启动", web_sub, "ok" if frontend else "off"),
+        "Ollama": (oll or "未运行",
+                   (f"{len(models)} 个模型 · {shown}" if models
+                    else ("已装但没有模型" if oll else "启动 DeepTutor 时会自动拉起")),
+                   "ok" if oll else "off"),
+        "手机": (phone, phone_sub, "ok" if (ts_ip or lan_first) else "off"),
+    }
+
+
+def boot_line(boot: Mapping[str, object] | None) -> str:
+    """底栏那行启动耗时；没启动过就直说，别显示 0.0 秒假装很快。"""
+    if not boot:
+        return "本次还没从控制台启动过 · 启动一次后这里显示各阶段耗时"
+    steps = []
+    if float(boot.get("ollama") or 0) >= 0.1:
+        steps.append(f"Ollama {float(boot['ollama']):.1f} s")
+    steps.append(f"后端 {float(boot.get('api') or 0):.1f} s")
+    steps.append(f"网页 {float(boot.get('web') or 0):.1f} s")
+    return (f"上次启动 {boot.get('at')} · 共 {float(boot.get('total') or 0):.1f} 秒"
+            f"（{' · '.join(steps)}）")
 
 
 def make_qr(url: str):
@@ -830,12 +884,25 @@ class TrayCard(ctk.CTkToplevel):
 
 
 # ---------------- 主窗口 ----------------
+WIN_W, WIN_H = 760, 940
+QR_W, QR_EMPTY_H = 252, 34
+
+
+def window_origin(win: tuple[int, int], screen: tuple[int, int], *, top: int = 40) -> tuple[int, int]:
+    """窗口左上角：水平居中，垂直尽量靠上但别越过屏幕（150% 缩放下 940 逻辑高度会超出任务栏）。"""
+    w, h = win
+    sw, sh = screen
+    x = max(0, (sw - w) // 2)
+    y = min(max(0, (sh - h) // 2), top)
+    return x, y
+
+
 class TutorApp(ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
         self.title(f"DeepTutor 控制台 {VERSION}")
         self._set_icon()
-        self.geometry("760x940")
+        self.geometry(f"{WIN_W}x{WIN_H}")
         self.minsize(700, 820)
         self.configure(fg_color=BG)
         self._busy = False
@@ -851,6 +918,7 @@ class TutorApp(ctk.CTk):
         self._tray_card: TrayCard | None = None
         self._rows: list[Row] = []
         self._net_src = ""
+        self._boot: dict[str, object] | None = None
         self._posted: queue.Queue = queue.Queue()
         self._build()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -988,22 +1056,29 @@ class TutorApp(ctk.CTk):
         ctk.CTkLabel(box, text="本地学习助手 · 一键启停 · 手机可访问", font=_font(11),
                      text_color=DIM, anchor="w").pack(anchor="w")
 
-        # 状态卡
+        # 状态卡：四块信息瓦片（大字=通不通，副行=细节），底下一行启动耗时
         card = ctk.CTkFrame(self, fg_color=CARD, corner_radius=14,
                             border_width=1, border_color=BORDER)
         card.pack(fill="x", padx=14, pady=6)
-        self.lbl_backend = ctk.CTkLabel(card, text="●  后端服务：检测中…", font=_font(12, True),
-                                        text_color=FAINT, anchor="w")
-        self.lbl_backend.pack(fill="x", padx=14, pady=(12, 3))
-        self.lbl_frontend = ctk.CTkLabel(card, text="●  网页界面：检测中…", font=_font(12, True),
-                                         text_color=FAINT, anchor="w")
-        self.lbl_frontend.pack(fill="x", padx=14, pady=3)
-        self.lbl_ollama = ctk.CTkLabel(card, text="●  Ollama：检测中…", font=_font(12),
-                                       text_color=DIM, anchor="w")
-        self.lbl_ollama.pack(fill="x", padx=14, pady=3)
-        self.lbl_net = ctk.CTkLabel(card, text="网络：--", font=_font(11),
-                                    text_color=DIM, anchor="w", justify="left")
-        self.lbl_net.pack(fill="x", padx=14, pady=(3, 12))
+        for col in range(2):
+            card.columnconfigure(col, weight=1, uniform="tile")
+        self.tiles: dict[str, tuple[ctk.CTkLabel, ctk.CTkLabel]] = {}
+        for i, name in enumerate(STATUS_TITLES):
+            tile = ctk.CTkFrame(card, fg_color=CARD2, corner_radius=10,
+                                border_width=1, border_color=BORDER)
+            tile.grid(row=i // 2, column=i % 2, sticky="nsew", padx=6, pady=6)
+            ctk.CTkLabel(tile, text=name, font=_font(10), text_color=FAINT,
+                         anchor="w").pack(fill="x", padx=12, pady=(10, 0))
+            value = ctk.CTkLabel(tile, text="检测中…", font=_font(16, True),
+                                 text_color=FAINT, anchor="w")
+            value.pack(fill="x", padx=12)
+            sub = ctk.CTkLabel(tile, text="", font=_font(10), text_color=DIM, anchor="w",
+                               justify="left", wraplength=300)
+            sub.pack(fill="x", padx=12, pady=(0, 10))
+            self.tiles[name] = (value, sub)
+        self.lbl_boot = ctk.CTkLabel(card, text=boot_line(None), font=_font(10),
+                                     text_color=FAINT, anchor="w", justify="left")
+        self.lbl_boot.grid(row=2, column=0, columnspan=2, sticky="ew", padx=16, pady=(0, 10))
 
         # 按钮区
         grid = ctk.CTkFrame(self, fg_color="transparent")
@@ -1043,10 +1118,11 @@ class TutorApp(ctk.CTk):
         qr_card.pack(fill="x", padx=14, pady=6)
         ctk.CTkLabel(qr_card, text="手机地址二维码", font=_font(12, True),
                      text_color=TEXT, anchor="w").pack(fill="x", padx=14, pady=(10, 4))
+        # 没出二维码时只留一条提示：252 高的白框会把日志卡挤到窗口外（150% 缩放下窗口本来就紧）
         self.qr_label = ctk.CTkLabel(
-            qr_card, text="点「二维码」按钮生成，直接显示在这里；\n刷新状态或关闭窗口后自动清除",
-            font=_font(11), text_color=FAINT, width=252, height=252,
-            fg_color=WHITE_PANEL, corner_radius=10)
+            qr_card, text="点「二维码」按钮生成，直接显示在这里；刷新或关闭窗口后自动清除",
+            font=_font(11), text_color=DIM, width=QR_W, height=QR_EMPTY_H,
+            fg_color=CARD2, corner_radius=10)
         self.qr_label.pack(pady=(2, 12))
 
         # 日志卡
@@ -1068,6 +1144,10 @@ class TutorApp(ctk.CTk):
                      font=_font(10), text_color=FAINT, anchor="w").pack(side="left")
         self._sync_autostart()
 
+        self.update_idletasks()
+        x, y = window_origin((WIN_W, WIN_H), (self.winfo_screenwidth(), self.winfo_screenheight()))
+        self.geometry(f"{WIN_W}x{WIN_H}+{x}+{y}")
+
     # ---------------- helpers ----------------
     def logline(self, msg: str) -> None:
         if threading.current_thread() is not threading.main_thread():
@@ -1081,7 +1161,7 @@ class TutorApp(ctk.CTk):
         self._persist(stamp + msg)
 
     def _persist(self, line: str) -> None:
-        """界面只是视图，logs\controller-*.log 才是事实。"""
+        r"""界面只是视图，logs\controller-*.log 才是事实。"""
         stamp = time.strftime("%Y-%m-%d ") + line + "\n"
         errors = []
         for folder in (self._log_dir, LOG_FALLBACK):
@@ -1169,28 +1249,28 @@ class TutorApp(ctk.CTk):
             if ts_ip:
                 phones.append(f"http://{ts_ip}:{PORT_WEB}")
             phones += [f"http://{ip}:{PORT_WEB}" for ip in lan]
-            self.post(lambda: self._apply_status(backend, frontend, oll, models, ts, lans, phones))
+            api_pids = pids_on_port(PORT_API)
+            web_pids = pids_on_port(PORT_WEB)
+            self.post(lambda: self._apply_status(backend, frontend, oll, models, ts, lans,
+                                                 phones, api_pids, web_pids))
         threading.Thread(target=work, daemon=True).start()
 
     def _apply_status(self, backend: bool, frontend: bool, oll: str | None,
-                      models: list[str], ts: str, lans: str, phones: list[str]) -> None:
+                      models: list[str], ts: str, lans: str, phones: list[str],
+                      api_pids: list[int] | None = None,
+                      web_pids: list[int] | None = None) -> None:
         self._phones = phones
-        self.lbl_backend.configure(
-            text=("●  后端服务：就绪（8001）" if backend else "○  后端服务：未启动（8001）"),
-            text_color=(GREEN if backend else RED))
-        self.lbl_frontend.configure(
-            text=("●  网页界面：可访问（3782）" if frontend else "○  网页界面：未启动（3782）"),
-            text_color=(GREEN if frontend else RED))
-        if oll:
-            shown = "、".join(models[:3]) + ("…" if len(models) > 3 else "")
-            self.lbl_ollama.configure(
-                text=f"●  Ollama {oll} · 模型 {len(models)} 个（{shown or '无'}）",
-                text_color=GREEN)
-        else:
-            self.lbl_ollama.configure(text="○  Ollama：未运行", text_color=RED)
-        self.lbl_net.configure(text=f"Tailscale：{ts}\n局域网：{lans}")
         ts_ip = None if ts == "未检测到" else ts
-        lan_first = next((ip for ip in lans.split(", ") if ip and ip != "未检测到"), None)
+        lan_list = [ip for ip in lans.split(", ") if ip and ip != "未检测到"]
+        tiles = status_tiles(backend=backend, frontend=frontend, oll=oll, models=models,
+                             ts_ip=ts_ip, lan=lan_list,
+                             api_pids=list(api_pids or []), web_pids=list(web_pids or []),
+                             api_port=PORT_API, web_port=PORT_WEB)
+        for name, (value, sub, tone) in tiles.items():
+            big, detail = self.tiles[name]
+            big.configure(text=value, text_color=TONE_COLORS.get(tone, FAINT))
+            detail.configure(text=sub)
+        lan_first = next((ip for ip in lan_list), None)
         if ts_ip and ts_ip != self._net_src:
             self.logline(f"手机地址来源：Tailscale {ts_ip}")
         elif not ts_ip and lan_first and lan_first != self._net_src:
@@ -1198,11 +1278,13 @@ class TutorApp(ctk.CTk):
         self._net_src = ts_ip or lan_first or ""
         self._details = detail_lines(
             backend=backend, models=models, ts_ip=ts_ip,
-            lan=[ip for ip in lans.split(", ") if ip and ip != "未检测到"],
+            lan=lan_list,
             api_port=PORT_API, web_port=PORT_WEB)
         self._rows = [
-            Row("后端", "就绪 · 8001" if backend else "未启动 · 8001", "ok" if backend else "off"),
-            Row("网页", "可访问 · 3782" if frontend else "未启动 · 3782", "ok" if frontend else "off"),
+            Row("后端", f"就绪 · {PORT_API}" if backend else f"未启动 · {PORT_API}",
+                "ok" if backend else "off"),
+            Row("网页", f"可访问 · {PORT_WEB}" if frontend else f"未启动 · {PORT_WEB}",
+                "ok" if frontend else "off"),
             Row("Ollama", f"{oll} · {len(models)} 个模型" if oll else "未运行", "ok" if oll else "off"),
             Row("手机", ts_ip or lan_first or "未检测到地址",
                 "ok" if (ts_ip or lan_first) else "off"),
@@ -1216,6 +1298,8 @@ class TutorApp(ctk.CTk):
         self._thread(self._start)
 
     def _start(self) -> None:
+        t0 = time.time()
+        t_oll = 0.0
         self.logline("检查 Ollama…")
         if not ollama_version():
             self.logline("Ollama 未运行，正在启动…")
@@ -1230,9 +1314,11 @@ class TutorApp(ctk.CTk):
             self.logline(f"Ollama 就绪（{ollama_version() or '未响应'}）" if ollama_version() else "Ollama 启动超时，请检查托盘图标。")
             self._owns_ollama = True
             self._owned |= pids_by_name("ollama", "ollama_llama_server", "ollama app") - before
+        t_oll = time.time() - t0
         if api_ready() and port_open(PORT_WEB):
             self.logline("DeepTutor 已在运行，直接打开网页。")
             self._open(WEB)
+            self.post(self.refresh)
             return
         self.logline("启动 DeepTutor（后台模式）…")
         try:
@@ -1249,16 +1335,25 @@ class TutorApp(ctk.CTk):
             if api_ready():
                 break
         if api_ready():
+            t_api = time.time() - t0
             self._owned |= {p for port in (PORT_API, PORT_WEB) for p in pids_on_port(port)}
             for _ in range(30):
                 if port_open(PORT_WEB):
                     break
                 time.sleep(0.5)
-            self.logline("DeepTutor 已就绪，正在打开网页…")
+            t_web = time.time() - t0
             self._open(WEB)
+            self.logline("DeepTutor 已就绪，正在打开网页。")
             self.logline("手机访问：复制手机地址或生成二维码。")
+            # 耗时只报这一次：几块瓦片上的「就绪」比这行更快看到，所以报在底栏
+            self._boot = {"at": time.strftime("%H:%M:%S"), "total": t_web,
+                          "ollama": t_oll, "api": t_api, "web": t_web}
+            self.logline(boot_line(self._boot))
+            self.post(lambda: self.lbl_boot.configure(text=boot_line(self._boot)))
+            self.post(self.refresh)
         else:
             self.logline("后端未就绪：请查看 D:\\DeepTutor\\deeptutor-start.stderr.log 或数据目录日志。")
+            self.post(self.refresh)
 
     def on_stop(self) -> None:
         if not messagebox.askyesno(
@@ -1295,6 +1390,7 @@ class TutorApp(ctk.CTk):
         still = [p for p in (PORT_API, PORT_WEB) if port_open(p)]
         self.logline("已停止 DeepTutor，端口已释放。" if not still
                      else f"端口仍被占用：{still}（多为外部启动的实例，未强杀）")
+        self.post(self.refresh)
 
     # ---------------- 地址 / 二维码 / 防火墙 ----------------
     def on_copy_local(self) -> None:
@@ -1365,7 +1461,8 @@ class TutorApp(ctk.CTk):
             img = make_qr(url)
             ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(img.width, img.height))
             self._qr_photo = ctk_img
-            self.qr_label.configure(image=ctk_img, text="", width=252, height=252)
+            self.qr_label.configure(image=ctk_img, text="", fg_color=WHITE_PANEL,
+                                    width=QR_W, height=QR_W)
             self.logline(f"{label}二维码已显示（{url}），刷新/关闭即清除。")
         except Exception as exc:  # noqa: BLE001
             self.logline(f"二维码生成失败：{exc}")
@@ -1373,9 +1470,9 @@ class TutorApp(ctk.CTk):
     def clear_qr(self) -> None:
         self._qr_photo = None
         try:
-            self.qr_label.configure(image=None,
-                                    text="点「二维码」按钮生成，直接显示在这里；\n刷新状态或关闭窗口后自动清除",
-                                    width=252, height=252)
+            self.qr_label.configure(image=None, fg_color=CARD2,
+                                    text="点「二维码」按钮生成，直接显示在这里；刷新或关闭窗口后自动清除",
+                                    width=QR_W, height=QR_EMPTY_H)
         except Exception:  # noqa: BLE001
             pass
 

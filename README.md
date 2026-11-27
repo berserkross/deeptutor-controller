@@ -2,7 +2,7 @@
 
 一只给 [DeepTutor](https://github.com/DeepTutor) 用的托盘控制台：一个窗口看清后端、网页、Ollama 和手机访问地址，右键托盘图标弹出状态卡片。
 
-当前版本：**2.5.0**（Windows 10/11）
+当前版本：**2.6.0**（Windows 10/11）
 
 ## 现在有什么
 
@@ -37,14 +37,14 @@ deeptutor_controller.py   全部界面与逻辑（单文件，约 1230 行）
 assets/deeptutor.ico      图标（打包进 exe）
 scripts/build.ps1         构建：生成 version_info → PyInstaller → 打印 SHA256
 scripts/make_version_info.py  从 VERSION 生成 version_info.txt
-tests/                    pytest 用例（卡片、托盘、环境、日志、互斥体、自启、明细、发版一致性）共 46 个
+tests/                    pytest 用例（卡片、托盘、环境、日志、互斥体、自启、明细、状态块、发版一致性）共 57 个
 ```
 
 ## 开发
 
 ```powershell
 pip install -r requirements-dev.txt
-python -m pytest -q                       # 46 个用例，约 0.2 秒
+python -m pytest -q                       # 57 个用例，约 0.2 秒
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 ```
 
