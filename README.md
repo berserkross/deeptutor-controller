@@ -2,7 +2,7 @@
 
 一只给 [DeepTutor](https://github.com/DeepTutor) 用的托盘控制台：一个窗口看清后端、网页、Ollama 和手机访问地址，右键托盘图标弹出状态卡片。
 
-当前版本：**2.4.0**（Windows 10/11）
+当前版本：**2.5.0**（Windows 10/11）
 
 ## 现在有什么
 
@@ -10,6 +10,8 @@
 - **一键启停**：只结束本次由控制台启动的进程，你自己开的 Ollama 不会被误杀。
 - **手机访问**：二维码（局域网 / Tailscale）、复制地址、防火墙放行按钮。
 - **托盘**：左键显示窗口；右键弹自绘状态卡片（四行彩色状态 + 五个动作），停止和退出要连点两次确认；关闭按钮收进托盘而不是退出。
+- **卡片明细**：点卡片里的状态行展开明细（Ollama 模型名、本机与手机地址），点任意一行即复制；再点一次收起，卡片按光标位置重新贴边。
+- **开机自启**：勾选写 `HKCU\...\CurrentVersion\Run`，取消即删；勾选状态直接读注册表，不另存配置，所以两个入口不会对不上。
 - **日志落盘**：`D:\DeepTutor\logs\controller-YYYYMMDD.log`，写不进自动回退到 `%LOCALAPPDATA%\DeepTutor\logs` 并在界面提示一次。
 - **单实例**：命名互斥体，重复打开只提示「控制台已经在运行了」。
 - **版本可见**：窗口标题、托盘卡片右上角、exe 属性三处一致。
@@ -35,14 +37,14 @@ deeptutor_controller.py   全部界面与逻辑（单文件，约 1230 行）
 assets/deeptutor.ico      图标（打包进 exe）
 scripts/build.ps1         构建：生成 version_info → PyInstaller → 打印 SHA256
 scripts/make_version_info.py  从 VERSION 生成 version_info.txt
-tests/                    pytest 用例（卡片、托盘、环境、日志、互斥体、发版一致性）共 35 个
+tests/                    pytest 用例（卡片、托盘、环境、日志、互斥体、自启、明细、发版一致性）共 46 个
 ```
 
 ## 开发
 
 ```powershell
 pip install -r requirements-dev.txt
-python -m pytest -q                       # 35 个用例，约 0.2 秒
+python -m pytest -q                       # 46 个用例，约 0.2 秒
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 ```
 

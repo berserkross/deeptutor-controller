@@ -20,10 +20,11 @@ import threading
 import time
 import tkinter as tk
 import urllib.request
+import winreg
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Mapping, Sequence
 from tkinter import font as tkfont
 from tkinter import messagebox
 
@@ -39,10 +40,12 @@ OLLAMA_MODELS = Path(os.environ.get("OLLAMA_MODELS") or r"E:\OllamaModels")
 ICON = APP_DIR / "icons" / "deeptutor.ico"
 OLLAMA_APP = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama app.exe"
 
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 LOG_DIR = APP_DIR / "logs"
 LOG_FALLBACK = Path(os.environ.get("LOCALAPPDATA") or str(APP_DIR)) / "DeepTutor" / "logs"
 MUTEX_NAME = "Local\\DeepTutorController"
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = "DeepTutorController"
 _MUTEXES: list[int] = []
 
 WEB = "http://127.0.0.1:3782"
@@ -180,6 +183,68 @@ def lan_ips() -> list[str]:
 
 def firewall_ok() -> bool:
     return FIREWALL_RULE in _ps(f'netsh advfirewall firewall show rule name="{FIREWALL_RULE}"')
+
+
+# ---------------- 开机自启（注册表 Run 键） ----------------
+def autostart_target() -> str:
+    """写进注册表的值。打包版就是 exe 自己；源码运行时没有稳定路径，返回空串。"""
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    return ""
+
+
+def autostart_read(target: str, *, key_path: str = RUN_KEY, name: str = RUN_NAME) -> str:
+    """'on' 已指向 target / 'other' 指向别的程序 / 'off' 没配 / 'error: …'。"""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+            value, _kind = winreg.QueryValueEx(key, name)
+    except FileNotFoundError:
+        return "off"
+    except OSError as exc:
+        return f"error: {exc}"
+    return "on" if str(value).strip().lower() == target.strip().lower() else "other"
+
+
+def autostart_write(target: str, *, key_path: str = RUN_KEY, name: str = RUN_NAME) -> str:
+    """写进去，成功返回空串，失败返回原因。"""
+    try:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, name, 0, winreg.REG_SZ, target)
+    except OSError as exc:
+        return str(exc)
+    return ""
+
+
+def autostart_remove(*, key_path: str = RUN_KEY, name: str = RUN_NAME) -> str:
+    """没有这一项也算成功。"""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, name)
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        return str(exc)
+    return ""
+
+
+# ---------------- 卡片明细 ----------------
+def phone_lines(ts_ip: str | None, lan: Sequence[str], *, web_port: int) -> list[str]:
+    """手机能打开的地址：Tailscale 优先，其次局域网。"""
+    urls = [f"http://{ts_ip}:{web_port}"] if ts_ip else []
+    return urls + [f"http://{ip}:{web_port}" for ip in lan if ip]
+
+
+def detail_lines(*, backend: bool, models: Sequence[str], ts_ip: str | None,
+                 lan: Sequence[str], api_port: int, web_port: int) -> dict[str, list[str]]:
+    """卡片里点一行展开的明细：每一行点下去都是复制，省得再来一个弹窗。"""
+    phones = phone_lines(ts_ip, lan, web_port=web_port)
+    return {
+        "后端": ([f"http://127.0.0.1:{api_port}"] if backend
+                 else ["后端没在运行", f"启动后地址：http://127.0.0.1:{api_port}"]),
+        "网页": [f"http://127.0.0.1:{web_port}"] + phones,
+        "Ollama": list(models) or ["没有模型"],
+        "手机": phones or ["还没有可用地址"],
+    }
 
 
 def make_qr(url: str):
@@ -410,7 +475,8 @@ class TrayCard(ctk.CTkToplevel):
     ACTION_H = 28
 
     def __init__(self, master, *, rows: Sequence[Row], actions: Sequence[TrayAction],
-                 version: str = "", on_close=None) -> None:
+                 version: str = "", on_close=None,
+                 details: Mapping[str, Sequence[str]] | None = None) -> None:
         super().__init__(master)
         self.withdraw()
         # CTk 只缩放自己的控件和窗口尺寸，手绘的 tk 控件不归它管，所以这里自己乘一遍；
@@ -427,6 +493,12 @@ class TrayCard(ctk.CTkToplevel):
         self._labels: dict[str, tk.Label] = {}
         self._handlers: dict[str, Callable[[], object]] = {}
         self._confirms: dict[str, RepeatConfirm] = {}
+        self._details = {str(k): list(v) for k, v in (details or {}).items()}
+        self._anchors: dict[str, tk.Frame] = {}
+        self._carets: dict[str, tk.Label] = {}
+        self._open_label: str | None = None
+        self._detail_frame: tk.Frame | None = None
+        self._anchor: tuple[int, int] | None = None   # 光标位置：展开明细后要按它重新定位
         self.card = ctk.CTkFrame(self, fg_color=CARD, corner_radius=12)
         self.card.pack(fill="both", expand=True, padx=1, pady=1)
         self._build(list(rows), list(actions), version)
@@ -452,23 +524,120 @@ class TrayCard(ctk.CTkToplevel):
                      font=self._font(9)).pack(side="right")
 
         for row in rows:
-            line = tk.Frame(self.card, bg=CARD, height=self._px(self.ROW_H))
-            line.pack(fill="x", padx=pad)
-            line.pack_propagate(False)
-            tk.Label(line, text="●", width=2, anchor="w", bg=CARD,
-                     fg=TONE_COLORS.get(row.tone, FAINT),
-                     font=self._font(8)).pack(side="left")
-            tk.Label(line, text=row.label, width=6, anchor="w", bg=CARD,
-                     fg=FAINT, font=self._font(10)).pack(side="left")
-            tk.Label(line, text=row.text, anchor="w", bg=CARD,
-                     fg=TONE_TEXT.get(row.tone, TEXT),
-                     font=self._font(10)).pack(side="left", fill="x", expand=True)
+            self._add_row(row, pad)
 
         tk.Frame(self.card, height=1, bg=BORDER).pack(
             fill="x", padx=pad, pady=(self._px(6), self._px(5)))
         for index, (label, action, danger) in enumerate(actions):
             last = index == len(actions) - 1
             self._add_action(label, action, danger, pad=pad, last=last)
+
+    def _add_row(self, row: Row, pad: int) -> None:
+        line = tk.Frame(self.card, bg=CARD, height=self._px(self.ROW_H), cursor="hand2")
+        line.pack(fill="x", padx=pad)
+        line.pack_propagate(False)
+        dot = tk.Label(line, text="●", width=2, anchor="w", bg=CARD,
+                       fg=TONE_COLORS.get(row.tone, FAINT), font=self._font(8))
+        dot.pack(side="left")
+        name = tk.Label(line, text=row.label, width=6, anchor="w", bg=CARD,
+                        fg=FAINT, font=self._font(10))
+        name.pack(side="left")
+        body = tk.Label(line, text=row.text, anchor="w", bg=CARD,
+                        fg=TONE_TEXT.get(row.tone, TEXT), font=self._font(10))
+        body.pack(side="left", fill="x", expand=True)
+        if not (self._details.get(row.label) or []):
+            return
+        caret = tk.Label(line, text="▸", width=2, anchor="e", bg=CARD,
+                         fg=FAINT, font=self._font(9), cursor="hand2")
+        caret.pack(side="right")
+        self._anchors[row.label] = line
+        self._carets[row.label] = caret
+        for widget in (line, dot, name, body, caret):
+            widget.bind("<Button-1>", lambda _event, key=row.label: self._toggle_detail(key))
+
+    def _toggle_detail(self, label: str) -> None:
+        """点状态行展开/收起明细：卡片是一次性快照，明细只做原始文本，点了就复制。"""
+        if self._closed:
+            return
+        if self._open_label == label:
+            self._drop_detail()
+            self._place()
+            return
+        self._drop_detail()
+        anchor = self._anchors.get(label)
+        lines = self._details.get(label) or []
+        if anchor is None or not lines:
+            return
+        frame = tk.Frame(self.card, bg=CARD)
+        for text in lines:
+            item = tk.Label(frame, text=text, anchor="w", justify="left", bg=CARD, fg=DIM,
+                            font=self._font(9), cursor="hand2",
+                            wraplength=self._px(self.WIDTH - 44))
+            item.pack(fill="x", padx=(self._px(26), self._px(6)), pady=(0, self._px(1)))
+            item.bind("<Button-1>", lambda _event, t=text, w=item: self._copy(t, w))
+            item.bind("<Enter>", lambda _event, w=item: w.configure(fg=TEXT))
+            item.bind("<Leave>", lambda _event, w=item: w.configure(fg=DIM))
+        frame.pack(fill="x", after=anchor)
+        self._detail_frame = frame
+        self._open_label = label
+        caret = self._carets.get(label)
+        if caret is not None:
+            caret.configure(text="▾")
+        self._place()
+
+    def _drop_detail(self) -> None:
+        previous, self._open_label = self._open_label, None
+        frame, self._detail_frame = self._detail_frame, None
+        if frame is not None:
+            try:
+                frame.destroy()
+            except Exception:   # noqa: BLE001  窗口正在销毁时别再补一刀
+                pass
+        caret = self._carets.get(previous) if previous else None
+        if caret is not None:
+            try:
+                caret.configure(text="▸")
+            except Exception:   # noqa: BLE001
+                pass
+
+    def _copy(self, text: str, widget: tk.Label) -> None:
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+        except Exception:       # noqa: BLE001  剪贴板被别的程序占着时别把卡片搞崩
+            return
+        try:
+            widget.configure(fg=GREEN)
+        except Exception:       # noqa: BLE001
+            return
+
+        def restore() -> None:
+            try:
+                widget.configure(fg=DIM)
+            except Exception:   # noqa: BLE001
+                pass
+
+        self.after(1200, restore)
+
+    def _screen_area(self) -> tuple[int, int, int, int]:
+        if self._anchor is not None:
+            area = work_area(self._anchor)
+            if area[2] > area[0] and area[3] > area[1]:
+                return area
+        return (0, 0, self.winfo_screenwidth(), self.winfo_screenheight())
+
+    def _place(self) -> None:
+        """按当前内容重算高度与位置：展开明细后卡片会变高，得往上长而不是被裁掉。"""
+        if self._closed:
+            return
+        self.update_idletasks()
+        height = self.card.winfo_reqheight() + 2
+        if self._anchor is not None:
+            x, y = card_position(self._anchor, (self._px(self.WIDTH), height), self._screen_area())
+        else:
+            x, y = self.winfo_x(), self.winfo_y()
+        # geometry 的宽高会被 CTk 再乘一次缩放，所以先除回去
+        self.geometry(f"{self.WIDTH}x{max(1, int(round(height / self._scale)))}+{int(x)}+{int(y)}")
 
     def _add_action(self, label: str, action: Callable[[], object], danger: bool, *,
                     pad: int, last: bool) -> None:
@@ -522,14 +691,18 @@ class TrayCard(ctk.CTkToplevel):
 
     def popup_near(self, cx: int, cy: int) -> "TrayCard":
         """贴在托盘图标旁边：右缘对着光标、向上展开，落在这块屏幕的工作区里。"""
-        self.update_idletasks()
-        height = self.card.winfo_reqheight() + 2
-        size = (self._px(self.WIDTH), height)
-        area = work_area((cx, cy))
-        if area[2] <= area[0] or area[3] <= area[1]:
-            area = (0, 0, self.winfo_screenwidth(), self.winfo_screenheight())
-        x, y = card_position((cx, cy), size, area)
-        return self.popup(x, y)
+        self._anchor = (int(cx), int(cy))
+        self._place()
+        self._other_fg = self._foreground()
+        try:
+            self.attributes("-topmost", True)
+            self.deiconify()
+            self.lift()
+            self.focus_force()
+        except Exception:       # noqa: BLE001  托盘场景下窗口管理不该把卡片拖死
+            pass
+        self._watch_foreground()
+        return self
 
     def _watch_foreground(self) -> None:
         if self._closed:
@@ -673,6 +846,7 @@ class TutorApp(ctk.CTk):
         self._log_dir = LOG_DIR
         self._qr_photo = None
         self._phones: list[str] = []
+        self._details: dict[str, list[str]] = {}
         self._tray: Tray | None = None
         self._tray_card: TrayCard | None = None
         self._rows: list[Row] = []
@@ -737,7 +911,7 @@ class TutorApp(ctk.CTk):
         ]
         try:
             card = TrayCard(self, rows=rows, actions=actions, version=f"v{VERSION}",
-                            on_close=self._on_card_closed)
+                            on_close=self._on_card_closed, details=self._details)
             card.arm("停止 DeepTutor", "再点一次确认停止", self.on_stop)
             card.arm("退出", "再点一次确认退出", self.on_quit)
             card.popup_near(x, y)
@@ -855,6 +1029,14 @@ class TutorApp(ctk.CTk):
                                 cursor="hand2")
             btn.grid(row=i // 2, column=i % 2, sticky="nsew", padx=4, pady=4)
 
+        # 开机自启：状态以注册表为准，不另存配置文件，省得两边对不上
+        self.chk_auto = ctk.CTkCheckBox(
+            self, text="开机自启：登录 Windows 后自动打开控制台", font=_font(11),
+            text_color=DIM, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+            checkbox_width=18, checkbox_height=18, corner_radius=6,
+            command=self.on_toggle_autostart)
+        self.chk_auto.pack(anchor="w", padx=22, pady=(2, 8))
+
         # 二维码卡
         qr_card = ctk.CTkFrame(self, fg_color=CARD, corner_radius=14,
                                border_width=1, border_color=BORDER)
@@ -884,6 +1066,7 @@ class TutorApp(ctk.CTk):
         foot.pack(fill="x", padx=14, pady=(0, 12))
         ctk.CTkLabel(foot, text=f"v{VERSION}  ·  数据：{HOME_DIR}  ·  模型：{OLLAMA_MODELS}",
                      font=_font(10), text_color=FAINT, anchor="w").pack(side="left")
+        self._sync_autostart()
 
     # ---------------- helpers ----------------
     def logline(self, msg: str) -> None:
@@ -942,6 +1125,35 @@ class TutorApp(ctk.CTk):
             print(f"open failed: {exc}")
 
     # ---------------- status ----------------
+    def _sync_autostart(self) -> None:
+        """勾选状态直接读注册表：注册表是唯一事实源，界面只是视图。"""
+        target = autostart_target()
+        if not target:
+            self.chk_auto.configure(state="disabled",
+                                    text="开机自启：打包版才有（源码运行时没有稳定路径）")
+            return
+        state = autostart_read(target)
+        if state == "on":
+            self.chk_auto.select()
+        elif state == "other":
+            self.chk_auto.select()
+            self.logline("开机自启现在指向别的程序：取消再勾一次，就会改成当前这份控制台。")
+        elif state.startswith("error"):
+            self.logline(f"读不到开机自启设置：{state[7:]}")
+
+    def on_toggle_autostart(self) -> None:
+        target = autostart_target()
+        if not target:
+            return
+        want = bool(self.chk_auto.get())
+        error = autostart_write(target) if want else autostart_remove()
+        if error:
+            self.chk_auto.deselect() if want else self.chk_auto.select()
+            self.logline(f"开机自启没改成：{error}")
+            return
+        self.logline("开机自启已开启：下次登录 Windows 会自动打开控制台，收进托盘等着。"
+                     if want else "开机自启已关闭。")
+
     def refresh(self) -> None:
         self.clear_qr()
         def work() -> None:
@@ -984,6 +1196,10 @@ class TutorApp(ctk.CTk):
         elif not ts_ip and lan_first and lan_first != self._net_src:
             self.logline(f"手机地址来源：局域网 {lan_first}（未检测到 Tailscale 地址）")
         self._net_src = ts_ip or lan_first or ""
+        self._details = detail_lines(
+            backend=backend, models=models, ts_ip=ts_ip,
+            lan=[ip for ip in lans.split(", ") if ip and ip != "未检测到"],
+            api_port=PORT_API, web_port=PORT_WEB)
         self._rows = [
             Row("后端", "就绪 · 8001" if backend else "未启动 · 8001", "ok" if backend else "off"),
             Row("网页", "可访问 · 3782" if frontend else "未启动 · 3782", "ok" if frontend else "off"),
@@ -1175,7 +1391,8 @@ def selftest() -> int:
     app.update()
     ok_clear = app._qr_photo is None
     card = TrayCard(app, rows=[Row("后端", "就绪 · 8001", "ok"), Row("手机", "10.0.0.2", "ok")],
-                    actions=[("退出", lambda: None, True)], version=f"v{VERSION}")
+                    actions=[("退出", lambda: None, True)], version=f"v{VERSION}",
+                    details={"后端": ["http://127.0.0.1:8001", "第二行明细"]})
     card.popup(300, 300)
     app.update()
     ok_card = card.winfo_viewable() == 1 and card.winfo_width() >= 250
@@ -1187,12 +1404,25 @@ def selftest() -> int:
     card._fire("退出")
     app.update()
     ok_arm = ok_arm and hits == [1] and not card.alive
+    detail = TrayCard(app, rows=[Row("后端", "就绪 · 8001", "ok")],
+                      actions=[("退出", lambda: None, True)], version=f"v{VERSION}",
+                      details={"后端": ["http://127.0.0.1:8001", "第二行明细"]})
+    detail.popup(300, 300)
+    app.update()
+    before = detail.winfo_height()
+    detail._toggle_detail("后端")
+    app.update()
+    ok_detail = detail._open_label == "后端" and detail.winfo_height() > before
+    detail._toggle_detail("后端")
+    app.update()
+    ok_detail = ok_detail and detail._open_label is None and detail.winfo_height() == before
+    detail.close()
     app.after(200, app.destroy)
     app.mainloop()
     marker = Path(os.environ.get("TEMP", ".")) / "deeptutor-gui-selftest.txt"
     marker.write_text(
         f"OK v{VERSION} {time.strftime('%Y-%m-%d %H:%M:%S')} qr={ok_qr} clear={ok_clear} "
-        f"card={ok_card} arm={ok_arm} log_err={app._log_error!r} log_dir={str(app._log_dir)} "
+        f"card={ok_card} arm={ok_arm} detail={ok_detail} log_err={app._log_error!r} log_dir={str(app._log_dir)} "
         f"backend={api_ready()} frontend={http_ok(WEB)} ollama={bool(ollama_version())}\n",
         encoding="utf-8")
     if sys.stdout:
