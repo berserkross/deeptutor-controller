@@ -1,5 +1,13 @@
 # 变更记录
 
+## [2.6.1] - 2026-11-28
+
+### 修复
+
+- **「停止 DeepTutor」失效**，两处真因：①`deeptutor stop` 少了 `--home`，CLI 去默认根目录找 launcher，永远回「当前没有后台 DeepTutor launcher 在运行」，启动成功也照样停不掉；②控制台只结束「本次由控制台启动」的进程，别处启动的实例（比如 `launch-deeptutor.ps1` 起的）点一次等于没点。现在 stop/start 都带 `--home E:\DeepTutorData`，之后再把占用 8001/3782 的进程清掉兜底，日志写清每个 PID 与 `deeptutor stop` 的原话；Ollama 仍只在本次由控制台拉起时才停。
+- CLI 是 GBK 输出，日志原来按 UTF-8 解会变成乱码；新增 `decode_output()` 先试 UTF-8 再退回 GBK。
+- 确认框文案改为「会结束占用 8001/3782 的 DeepTutor 进程」，端口没释放时提示「权限不足或进程还没退出」，不再说「未强杀」。
+
 ## [2.6.0] - 2026-11-28
 
 ### 改进

@@ -40,7 +40,7 @@ OLLAMA_MODELS = Path(os.environ.get("OLLAMA_MODELS") or r"E:\OllamaModels")
 ICON = APP_DIR / "icons" / "deeptutor.ico"
 OLLAMA_APP = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama app.exe"
 
-VERSION = "2.6.0"
+VERSION = "2.6.1"
 LOG_DIR = APP_DIR / "logs"
 LOG_FALLBACK = Path(os.environ.get("LOCALAPPDATA") or str(APP_DIR)) / "DeepTutor" / "logs"
 MUTEX_NAME = "Local\\DeepTutorController"
@@ -153,6 +153,18 @@ def pids_on_port(port: int) -> list[int]:
     out = _ps(f"Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | "
               f"Select-Object -ExpandProperty OwningProcess -Unique")
     return [int(x) for x in re.findall(r"\b\d{2,8}\b", out)]
+
+
+def decode_output(raw: bytes | str) -> str:
+    """DeepTutor CLI 在中文 Windows 上按 GBK 写管道，先按 UTF-8 试，再退回 GBK。"""
+    if isinstance(raw, str):
+        return raw
+    for enc in ("utf-8", "gbk"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "replace")
 
 
 def pids_by_name(*names: str) -> set[int]:
@@ -1322,10 +1334,9 @@ class TutorApp(ctk.CTk):
             return
         self.logline("启动 DeepTutor（后台模式）…")
         try:
-            r = subprocess.run([str(DEEPTUTOR_EXE), "start", "--detach", "--no-browser"],
-                               capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               env=_env(), cwd=str(APP_DIR), timeout=240)
-            tail = ((r.stdout or "") + (r.stderr or "")).strip()[-220:]
+            r = subprocess.run([str(DEEPTUTOR_EXE), "start", "--detach", "--no-browser", "--home", str(HOME_DIR)],
+                               capture_output=True, env=_env(), cwd=str(APP_DIR), timeout=240)
+            tail = (decode_output(r.stdout or b"") + decode_output(r.stderr or b"")).strip()[-220:]
             if tail:
                 self.logline(tail)
         except subprocess.TimeoutExpired:
@@ -1358,22 +1369,28 @@ class TutorApp(ctk.CTk):
     def on_stop(self) -> None:
         if not messagebox.askyesno(
                 "停止确认",
-                "确定停止 DeepTutor 吗？\n（只结束本次由控制台启动的进程；网页将断开；你自己开的 Ollama 不动）"):
+                "确定停止 DeepTutor 吗？\n（会结束占用 8001/3782 的 DeepTutor 进程；网页将断开；你自己开的 Ollama 不动）"):
             return
         self._thread(self._stop)
 
     def _stop(self) -> None:
         self.logline("停止 DeepTutor…")
         try:
-            subprocess.run([str(DEEPTUTOR_EXE), "stop"], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", env=_env(), cwd=str(APP_DIR), timeout=90)
+            res = subprocess.run([str(DEEPTUTOR_EXE), "stop", "--home", str(HOME_DIR)], capture_output=True,
+                                 env=_env(), cwd=str(APP_DIR), timeout=90)
+            said = (decode_output(res.stdout or b"") or decode_output(res.stderr or b"")).strip().splitlines()
+            if said:
+                self.logline(f"deeptutor stop：{said[-1]}")
         except Exception as exc:  # noqa: BLE001
             self.logline(f"deeptutor stop 返回：{exc}")
-        leftovers = sorted({pid for port in (PORT_API, PORT_WEB)
-                            for pid in pids_on_port(port) if pid in self._owned})
-        for pid in leftovers:
+        holding: dict[int, list[int]] = {}
+        for port in (PORT_API, PORT_WEB):
+            for pid in pids_on_port(port):
+                holding.setdefault(pid, []).append(port)
+        for pid in sorted(holding):
+            ports_txt = "、".join(str(port) for port in holding[pid])
             _ps(f"Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue")
-            self.logline(f"已结束本次启动的残留进程 PID {pid}")
+            self.logline(f"已结束占用端口 {ports_txt} 的进程 PID {pid}")
         if self._owns_ollama:
             doomed = sorted(self._owned & pids_by_name("ollama", "ollama_llama_server", "ollama app"))
             if doomed:
@@ -1389,7 +1406,7 @@ class TutorApp(ctk.CTk):
         self._owns_ollama = False
         still = [p for p in (PORT_API, PORT_WEB) if port_open(p)]
         self.logline("已停止 DeepTutor，端口已释放。" if not still
-                     else f"端口仍被占用：{still}（多为外部启动的实例，未强杀）")
+                     else f"端口仍被占用：{still}（权限不足或进程还没退出，稍后点「刷新状态」再看）")
         self.post(self.refresh)
 
     # ---------------- 地址 / 二维码 / 防火墙 ----------------
