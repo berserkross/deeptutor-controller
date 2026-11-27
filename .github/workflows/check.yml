@@ -10,9 +10,9 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -44,7 +44,7 @@ jobs:
           Get-Item "dist\DeepTutor 控制台.exe" | Select-Object Name, Length
           (Get-FileHash "dist\DeepTutor 控制台.exe" -Algorithm SHA256).Hash
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: DeepTutorConsole-exe
           path: dist/DeepTutor 控制台.exe
